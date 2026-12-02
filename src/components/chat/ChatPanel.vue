@@ -42,7 +42,7 @@
     </header>
 
     <div v-if="!models.configured && models.loaded" class="border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800">
-      还没配置 AI 模型，<RouterLink to="/settings?section=models" class="font-medium underline">前往设置</RouterLink>后即可提问。
+      还没配置 AI 模型或本机 Harness，<RouterLink to="/settings?section=models" class="font-medium underline">前往设置</RouterLink>连接后即可免 API 或使用自有密钥提问。
     </div>
 
     <div ref="scroller" class="min-h-0 flex-1 overflow-y-auto px-4 py-5" @scroll="onScroll">

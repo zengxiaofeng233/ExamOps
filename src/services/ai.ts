@@ -1,6 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type {
-  ChatEvent, ContextMode, Conversation, ConversationDetail, ConversationScope, Message, ModelProfile,
+  ChatEvent, ContextMode, Conversation, ConversationDetail, ConversationScope, HarnessStatus, Message, ModelProfile,
   ModelListInput, ProfileInput, SaveProfileResult, TestReport, TutorMode, UsageSummary, ImageAttachment
 } from '@/types/ai'
 import type { LessonPart, StartTeachingInput, TeachAction } from '@/types/study'
@@ -12,6 +12,7 @@ export const ModelService = {
   setDefault: (id: number) => invoke<void>('set_default_model_profile', { id }),
   test: (input: ProfileInput) => invoke<TestReport>('test_model_profile', { input }),
   fetchModels: (input: ModelListInput) => invoke<string[]>('fetch_available_models', { input }),
+  detectHarnesses: () => invoke<HarnessStatus[]>('detect_harnesses'),
   usage: () => invoke<UsageSummary>('get_ai_usage')
 }
 

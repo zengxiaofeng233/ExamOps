@@ -13,8 +13,6 @@
 
 ## 命令清单
 
-`send_message` 的 `input.images` 为可选数组（省略时按纯文字消息处理），每项包含 `name` 和 `data_url`（PNG / JPEG / WebP 的 base64 data URL）。每条消息最多 4 张，每张解码后最多 5 MB。图片保存在用户消息的 `meta.images`，随历史和重新生成传递；`content` 可在有图片时为空。数据库表结构保持不变。
-
 ### `commands/ai.rs`
 
 | 命令 | 参数 | 返回 | 说明 |
@@ -24,6 +22,7 @@
 | `delete_model_profile` | `id`: i64 | () | 删除模型配置及其保存的 API Key。 |
 | `set_default_model_profile` | `id`: i64 | () | 设为默认模型。 |
 | `test_model_profile` | `input`: profiles::ProfileInput | TestReport | 测试连接（使用表单中尚未保存的值；未填写 API Key 时使用已保存的）。 |
+| `detect_harnesses` | — | Vec<ai::harness::HarnessStatus> | 自动扫描本机可用的 AI Harness（Antigravity、WorkBuddy、Codex、Claude Code 等）。 |
 | `fetch_available_models` | `input`: profiles::ModelListInput | Vec<String> | 获取接口的模型列表；无需先填写模型名称或保存配置，密钥留空时复用同一地址的已存密钥。 |
 | `get_ai_usage` | — | ai::UsageSummary | Token 用量统计（今天 / 累计）。 |
 | `list_conversations` | `courseId`: i64 | Vec<Conversation> | 课程的全部对话（AI 问答与 AI 学习）。 |
@@ -48,8 +47,6 @@
 | `update_app_settings` | `settings`: AppSettings | AppSettings | 保存应用设置（数值会被校正到允许范围）。 |
 | `get_app_info` | — | AppInfo | 版本、数据目录、数据库与资料占用、数据库结构版本。 |
 | `check_for_updates` | — | Option<AvailableUpdate> | 检查 GitHub 正式 Release，仅返回版本号更高且包含 Windows x64 安装包的版本；不下载或安装。 |
-| `download_update` | `version`: String, `onProgress`: Channel<DownloadProgress> | () | 重新确认正式版本，下载对应签名包；推送 downloaded/total 字节进度，校验成功后暂存在进程内，不自动安装。 |
-| `install_update` | — | () | 安装已校验的更新包；资料处理期间拒绝安装，成功启动安装程序后退出，由安装程序重新打开应用。 |
 | `open_data_dir` | — | () | 在资源管理器中打开数据目录。 |
 | `open_external_url` | `url`: String | () | 在系统浏览器中打开 http(s) 链接（AI 回答中的链接、网课）。 |
 | `save_last_location` | `location`: LastLocation | () | 记住当前页面（下次启动时恢复）。 |
@@ -103,8 +100,8 @@
 | `get_documents` | `courseId`: i64 | Vec<Document> | 课程的资料列表。 |
 | `get_document` | `id`: i64 | Document | 单份资料。 |
 | `get_document_content` | `id`: i64 | String | 资料全部页面拼接成的纯文本。 |
-| `import_document` | `courseId`: i64, `path`: String, `onProgress`: Channel | Document | 复制资料并加入持久化后台队列；返回时不代表解析完成。 |
-| `reprocess_document` | `id`: i64, `onProgress`: Channel | Document | 加入后台重新解析队列，失败时保留原结果和章节引用。 |
+| `import_document` | `courseId`: i64, `path`: String, `onProgress`: Channel | Document | 保存资料并加入持久化后台队列，Channel 通知入队；进度从资料状态查询。 |
+| `reprocess_document` | `id`: i64, `onProgress`: Channel | Document | Queue a re-parse without replacing the previously usable result. |
 | `delete_document` | `id`: i64 | () | 删除资料及其章节、片段和图片（原文件不受影响）。 |
 | `get_document_sections` | `documentId`: i64 | Vec<Section> | 资料的章节树。 |
 | `edit_document_section` | `documentId`: i64, `sectionId`: i64, `edit`: documents::edit::SectionEdit | Vec<Section> | 手动调整章节；保留原文及已有引用，和重新解析互斥。 |
@@ -148,13 +145,3 @@
 | `save_reading_position` | `courseId`: i64, `documentId`: i64, `page`: i64 | () | 记录阅读位置（同一资料 10 分钟内只计一次阅读活动）。 |
 | `get_dashboard` | — | Vec<CourseDigest> | 首页概况：每门课程的进度、今日到期复习、未解决错题和考试倒计时。 |
 
-
-
-### 文档后台处理与页面断点
-
-- `document_jobs` 保存队列和进度，`document_page_drafts` 保存增量页面；启动时将中断任务重新排队。迁移只新增表，不改写已有资料。
-- 初次导入时 `get_document_pages` 可读取已完成的草稿页；重新解析期间继续返回上一次完整结果。章节、搜索和 AI 仍以完整解析结果为准。
-- Python `--input` 支持 `--cache-dir`、`--ocr-mode auto|cpu`。`--progress` 在 stderr 输出原有 progress 事件，以及 `{ "page_result": { "page": ..., "images": [...], "total": N } }`；stdout 保持最终协议 v2 JSON。
-- PDF 按页缓存位于资料目录 `<course>/<document>_ocr/<fingerprint>/`，以源文件、模型内容、识别模式和缓存版本校验；原子写入完整页后才能复用。Word/PPT 的图片 OCR 使用内容缓存，恢复时无需重复识别已经完成的图片。
-- 完整正文与索引最终在同一事务提交；图片目录保留备份直到事务完成，启动时恢复被中断的目录交换。锁定章节校验沿用原规则。
-- Windows 安装包使用 `onnxruntime-directml`；不能同时安装 CPU 版 `onnxruntime`。DirectML 顺序推理、禁用内存模式，失败回退 CPU；CPU 使用受内存限制的 spawn 工作进程。关闭父进程后解析器与工作进程自动退出。

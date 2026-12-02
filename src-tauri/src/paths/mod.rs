@@ -778,8 +778,8 @@ mod tests {
         let server = MockServer::start(vec![MockReply::Json(reply)]).await;
         let ai = AiState::new(Arc::new(MemoryStore::default()));
         profiles::save(&mut conn, ai.secrets.as_ref(), profiles::ProfileInput {
-            id: None, name: "Mock".into(), base_url: server.url(), model: "m".into(), temperature: 0.2, top_p: None,
-            max_output_tokens: 1024, context_window: 16000, timeout_secs: 10, json_mode: false, api_key: None,
+            name: "Mock".into(), base_url: server.url(), model: "m".into(), temperature: 0.2,
+            max_output_tokens: 1024, context_window: 16000, timeout_secs: 10, ..Default::default()
         }).unwrap();
         drop(conn);
         let detail = recommend_with_ai(&paths, &ai, RecommendInput { course_id: 1, mode: None, preferences: "每天一小时".into() }).await.unwrap();

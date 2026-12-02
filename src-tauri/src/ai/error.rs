@@ -16,6 +16,8 @@ pub enum GatewayError {
     InvalidResponse(String),
     /// The connection dropped part-way through a streamed answer.
     Interrupted(String),
+    /// Local CLI / desktop harness error (already formatted for the student).
+    Harness(String),
     Cancelled,
 }
 
@@ -23,7 +25,7 @@ impl std::fmt::Display for GatewayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let detail = |d: &str| if d.is_empty() { String::new() } else { format!("：{d}") };
         match self {
-            GatewayError::NoProfile => write!(f, "尚未配置 AI 模型，请先在“设置 → AI 模型”中添加接口"),
+            GatewayError::NoProfile => write!(f, "尚未配置 AI 模型，请先在“设置 → AI 模型”中添加接口或连接本机 Harness"),
             GatewayError::InvalidUrl(url) => write!(f, "接口地址无效（{url}），需以 http:// 或 https:// 开头"),
             GatewayError::Network(e) => write!(f, "无法连接到 AI 服务，请检查网络或接口地址{}", detail(e)),
             GatewayError::Timeout => write!(f, "AI 服务响应超时，请稍后重试或在模型设置中延长超时时间"),
@@ -36,6 +38,7 @@ impl std::fmt::Display for GatewayError {
             // The transport error ("error decoding response body"…) means nothing to a student;
             // it stays available through `Debug` for diagnostics.
             GatewayError::Interrupted(_) => write!(f, "连接中断，已保留已生成的内容，可重试生成"),
+            GatewayError::Harness(message) => write!(f, "{message}"),
             GatewayError::Cancelled => write!(f, "已停止生成"),
         }
     }
@@ -75,6 +78,7 @@ impl GatewayError {
             GatewayError::Server { .. } => "server",
             GatewayError::InvalidResponse(_) => "invalid_response",
             GatewayError::Interrupted(_) => "interrupted",
+            GatewayError::Harness(_) => "harness",
             GatewayError::Cancelled => "cancelled",
         }
     }

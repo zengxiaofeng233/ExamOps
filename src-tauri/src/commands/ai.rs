@@ -51,9 +51,21 @@ pub async fn test_model_profile(paths: State<'_, AppPaths>, ai: State<'_, AiStat
     Ok(report)
 }
 
+/// 自动扫描本机可用的 AI Harness（Antigravity、WorkBuddy、Codex、Claude Code 等）。
+#[tauri::command]
+pub async fn detect_harnesses() -> AppResult<Vec<ai::harness::HarnessStatus>> {
+    Ok(ai::harness::detect_all().await)
+}
+
 /// 获取接口的模型列表；无需先填写模型名称或保存配置，密钥留空时复用同一地址的已存密钥。
 #[tauri::command]
 pub async fn fetch_available_models(paths: State<'_, AppPaths>, ai: State<'_, AiState>, input: profiles::ModelListInput) -> AppResult<Vec<String>> {
+    if input.provider_kind.trim() == profiles::PROVIDER_HARNESS {
+        let kind = profiles::HarnessKind::from_id(&input.harness)
+            .ok_or_else(|| crate::error::AppError::invalid("请选择有效的 Harness 类型"))?;
+        let custom = (!input.base_url.trim().is_empty()).then_some(input.base_url.trim());
+        return Ok(ai::harness::list_models(kind, custom, input.timeout_secs).await?);
+    }
     let endpoint = profiles::models_endpoint(&input.base_url)?;
     let key = match (input.api_key, input.id) {
         (Some(key), _) if !key.trim().is_empty() => Some(key.trim().to_string()),

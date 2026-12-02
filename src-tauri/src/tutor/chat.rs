@@ -332,8 +332,8 @@ mod tests {
         let (paths, mut conn) = test_support::course_with_document();
         let ai = AiState::new(Arc::new(MemoryStore::default()));
         let input = profiles::ProfileInput {
-            id: None, name: "Mock".into(), base_url: server.url(), model: "mock-model".into(), temperature: 0.2, top_p: None,
-            max_output_tokens: 512, context_window: 16000, timeout_secs: 10, json_mode: false, api_key: Some("sk-mock-123456789".into()),
+            name: "Mock".into(), base_url: server.url(), model: "mock-model".into(), temperature: 0.2,
+            max_output_tokens: 512, context_window: 16000, timeout_secs: 10, api_key: Some("sk-mock-123456789".into()), ..Default::default()
         };
         profiles::save(&mut conn, ai.secrets.as_ref(), input).unwrap();
         let conversation = super::super::create(&conn, super::super::CreateConversation { course_id: 1, mode: None, title: None, context_mode: None, scope: None }, crate::context::ContextMode::Auto).unwrap();

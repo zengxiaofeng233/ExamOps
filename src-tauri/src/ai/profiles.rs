@@ -1,4 +1,5 @@
-//! User-configured AI models (BYOK). Keys live in the OS credential store.
+//! User-configured AI models (BYOK OpenAI-compatible APIs and local CLI/desktop Harnesses).
+//! Keys live in the OS credential store; Harnesses reuse the user's local sign-in at zero API cost.
 
 use super::error::GatewayError;
 use crate::error::{AppError, AppResult, OptionalRow};
@@ -6,10 +7,85 @@ use crate::security::{key_hint, SecretStore};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+pub const PROVIDER_OPENAI: &str = "openai_compat";
+pub const PROVIDER_HARNESS: &str = "harness";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Antigravity,
+    Workbuddy,
+    Codex,
+    Claude,
+    Dsh,
+    Opencode,
+    Kimi,
+    Custom,
+}
+
+impl HarnessKind {
+    pub const ALL: &'static [HarnessKind] = &[
+        HarnessKind::Antigravity,
+        HarnessKind::Workbuddy,
+        HarnessKind::Codex,
+        HarnessKind::Claude,
+        HarnessKind::Dsh,
+        HarnessKind::Opencode,
+        HarnessKind::Kimi,
+        HarnessKind::Custom,
+    ];
+
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "workbuddy" => Some(Self::Workbuddy),
+            "codex" => Some(Self::Codex),
+            "claude" | "claude_code" => Some(Self::Claude),
+            "dsh" | "deepseek" => Some(Self::Dsh),
+            "opencode" => Some(Self::Opencode),
+            "kimi" => Some(Self::Kimi),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Workbuddy => "workbuddy",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Dsh => "dsh",
+            Self::Opencode => "opencode",
+            Self::Kimi => "kimi",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Workbuddy => "WorkBuddy",
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+            Self::Dsh => "DeepSeek Harness",
+            Self::Opencode => "OpenCode",
+            Self::Kimi => "Kimi Code",
+            Self::Custom => "自定义命令",
+        }
+    }
+}
+
+fn default_provider_kind() -> String {
+    PROVIDER_OPENAI.to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelProfile {
     pub id: i64,
     pub name: String,
+    pub provider_kind: String,
+    pub harness: String,
     pub base_url: String,
     pub model: String,
     pub temperature: f64,
@@ -30,7 +106,13 @@ pub struct ModelProfile {
 pub struct ProfileInput {
     pub id: Option<i64>,
     pub name: String,
+    #[serde(default = "default_provider_kind")]
+    pub provider_kind: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub model: String,
     pub temperature: f64,
     pub top_p: Option<f64>,
@@ -43,17 +125,40 @@ pub struct ProfileInput {
     pub api_key: Option<String>,
 }
 
+impl Default for ProfileInput {
+    fn default() -> Self {
+        ProfileInput {
+            id: None,
+            name: String::new(),
+            provider_kind: PROVIDER_OPENAI.into(),
+            harness: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            temperature: 0.3,
+            top_p: None,
+            max_output_tokens: 2048,
+            context_window: 32000,
+            timeout_secs: 120,
+            json_mode: false,
+            api_key: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SaveResult {
     pub profile: ModelProfile,
     pub warning: Option<String>,
 }
 
-/// Everything needed to call the API, including the secret.
+/// Everything needed to call the API or local Harness, including any secret.
 #[derive(Clone)]
 pub struct ResolvedProfile {
     pub id: Option<i64>,
     pub name: String,
+    pub harness: Option<HarnessKind>,
+    pub model_override: Option<String>,
+    /// Normalized `/chat/completions` URL for OpenAI-compatible APIs, or optional custom path/command for Harnesses.
     pub endpoint: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -68,32 +173,39 @@ pub struct ResolvedProfile {
 impl std::fmt::Debug for ResolvedProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print the key.
-        f.debug_struct("ResolvedProfile").field("name", &self.name).field("endpoint", &self.endpoint).field("model", &self.model).finish()
+        f.debug_struct("ResolvedProfile")
+            .field("name", &self.name)
+            .field("harness", &self.harness)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .finish()
     }
 }
 
-const COLUMNS: &str = "id, name, base_url, model, temperature, top_p, max_output_tokens, context_window, timeout_secs,
+const COLUMNS: &str = "id, name, provider_kind, harness, base_url, model, temperature, top_p, max_output_tokens, context_window, timeout_secs,
     json_mode, is_default, key_storage, key_hint, created_at, updated_at";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelProfile> {
-    let key_storage: String = row.get(11)?;
+    let key_storage: String = row.get(13)?;
     Ok(ModelProfile {
         id: row.get(0)?,
         name: row.get(1)?,
-        base_url: row.get(2)?,
-        model: row.get(3)?,
-        temperature: row.get(4)?,
-        top_p: row.get(5)?,
-        max_output_tokens: row.get(6)?,
-        context_window: row.get(7)?,
-        timeout_secs: row.get(8)?,
-        json_mode: row.get(9)?,
-        is_default: row.get(10)?,
+        provider_kind: row.get(2)?,
+        harness: row.get(3)?,
+        base_url: row.get(4)?,
+        model: row.get(5)?,
+        temperature: row.get(6)?,
+        top_p: row.get(7)?,
+        max_output_tokens: row.get(8)?,
+        context_window: row.get(9)?,
+        timeout_secs: row.get(10)?,
+        json_mode: row.get(11)?,
+        is_default: row.get(12)?,
         has_key: key_storage != "none",
         key_storage,
-        key_hint: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        key_hint: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
     })
 }
 
@@ -118,6 +230,11 @@ pub fn endpoint(base_url: &str) -> Result<String, GatewayError> {
 #[derive(Deserialize)]
 pub struct ModelListInput {
     pub id: Option<i64>,
+    #[serde(default = "default_provider_kind")]
+    pub provider_kind: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
     pub base_url: String,
     pub api_key: Option<String>,
     pub timeout_secs: u64,
@@ -138,14 +255,47 @@ pub fn models_endpoint(base_url: &str) -> Result<String, GatewayError> {
     Ok(parsed.into())
 }
 
+fn normalize_kind_and_harness(provider_kind: &str, harness: &str) -> AppResult<(String, Option<HarnessKind>)> {
+    let kind = provider_kind.trim();
+    if kind.is_empty() || kind == PROVIDER_OPENAI {
+        return Ok((PROVIDER_OPENAI.to_string(), None));
+    }
+    if kind == PROVIDER_HARNESS {
+        let parsed = HarnessKind::from_id(harness)
+            .ok_or_else(|| AppError::invalid("请选择要连接的本机 Harness 类型（如 Antigravity、WorkBuddy、Codex）"))?;
+        return Ok((PROVIDER_HARNESS.to_string(), Some(parsed)));
+    }
+    Err(AppError::invalid("未知的模型接入方式"))
+}
+
+fn normalize_model_override(model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub fn validate(input: &ProfileInput) -> AppResult<()> {
     if input.name.trim().is_empty() {
         return Err(AppError::invalid("请填写配置名称"));
     }
-    if input.model.trim().is_empty() {
-        return Err(AppError::invalid("请填写模型名称"));
+    let (_, harness) = normalize_kind_and_harness(&input.provider_kind, &input.harness)?;
+    match harness {
+        None => {
+            if input.model.trim().is_empty() {
+                return Err(AppError::invalid("请填写模型名称"));
+            }
+            endpoint(&input.base_url).map_err(|e| AppError::invalid(e.to_string()))?;
+        }
+        Some(HarnessKind::Custom) => {
+            if input.base_url.trim().is_empty() {
+                return Err(AppError::invalid("自定义命令 Harness 请填写启动命令或程序路径"));
+            }
+        }
+        Some(_) => {}
     }
-    endpoint(&input.base_url).map_err(|e| AppError::invalid(e.to_string()))?;
     let checks = [
         ((0.0..=2.0).contains(&input.temperature), "温度需在 0–2 之间"),
         (input.top_p.map(|p| (0.0..=1.0).contains(&p)).unwrap_or(true), "Top P 需在 0–1 之间"),
@@ -175,15 +325,17 @@ pub fn get(conn: &Connection, id: i64) -> AppResult<ModelProfile> {
 
 pub fn save(conn: &mut Connection, store: &dyn SecretStore, input: ProfileInput) -> AppResult<SaveResult> {
     validate(&input)?;
+    let (provider_kind, harness_kind) = normalize_kind_and_harness(&input.provider_kind, &input.harness)?;
+    let harness_id = harness_kind.map(HarnessKind::id).unwrap_or("");
     let tx = conn.transaction()?;
     let id = match input.id {
         Some(id) => {
             let updated = tx.execute(
-                "UPDATE model_profiles SET name = ?1, base_url = ?2, model = ?3, temperature = ?4, top_p = ?5,
-                 max_output_tokens = ?6, context_window = ?7, timeout_secs = ?8, json_mode = ?9,
-                 updated_at = datetime('now', 'localtime') WHERE id = ?10",
-                params![input.name.trim(), input.base_url.trim(), input.model.trim(), input.temperature, input.top_p,
-                        input.max_output_tokens, input.context_window, input.timeout_secs, input.json_mode, id],
+                "UPDATE model_profiles SET name = ?1, provider_kind = ?2, harness = ?3, base_url = ?4, model = ?5,
+                 temperature = ?6, top_p = ?7, max_output_tokens = ?8, context_window = ?9, timeout_secs = ?10, json_mode = ?11,
+                 updated_at = datetime('now', 'localtime') WHERE id = ?12",
+                params![input.name.trim(), provider_kind, harness_id, input.base_url.trim(), input.model.trim(),
+                        input.temperature, input.top_p, input.max_output_tokens, input.context_window, input.timeout_secs, input.json_mode, id],
             )?;
             if updated == 0 {
                 return Err(AppError::NotFound("模型配置"));
@@ -193,16 +345,18 @@ pub fn save(conn: &mut Connection, store: &dyn SecretStore, input: ProfileInput)
         None => {
             let first: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM model_profiles)", [], |r| r.get(0))?;
             tx.execute(
-                "INSERT INTO model_profiles (name, base_url, model, temperature, top_p, max_output_tokens, context_window,
-                 timeout_secs, json_mode, is_default) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![input.name.trim(), input.base_url.trim(), input.model.trim(), input.temperature, input.top_p,
-                        input.max_output_tokens, input.context_window, input.timeout_secs, input.json_mode, first],
+                "INSERT INTO model_profiles (name, provider_kind, harness, base_url, model, temperature, top_p,
+                 max_output_tokens, context_window, timeout_secs, json_mode, is_default)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![input.name.trim(), provider_kind, harness_id, input.base_url.trim(), input.model.trim(),
+                        input.temperature, input.top_p, input.max_output_tokens, input.context_window, input.timeout_secs, input.json_mode, first],
             )?;
             tx.last_insert_rowid()
         }
     };
     let mut warning = None;
-    if let Some(key) = input.api_key.as_deref().map(str::trim) {
+    let key_input = if harness_kind.is_some() { Some("") } else { input.api_key.as_deref().map(str::trim) };
+    if let Some(key) = key_input {
         let _ = store.delete(&secret_name(id));
         if key.is_empty() {
             tx.execute(
@@ -270,22 +424,40 @@ pub fn resolve(conn: &Connection, store: &dyn SecretStore, id: Option<i64>) -> R
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let api_key = match storage.as_str() {
-        "keyring" => Some(store.get(&secret_name(id)).map_err(|e| AppError::msg(format!("无法读取 API Key：{e}")))?
-            .ok_or_else(|| AppError::msg("系统凭据中找不到该模型的 API Key，请在设置中重新填写"))?),
-        "local" => local,
-        _ => None,
-    };
     let profile = get(conn, id)?;
+    let api_key = if profile.provider_kind == PROVIDER_HARNESS {
+        None
+    } else {
+        match storage.as_str() {
+            "keyring" => Some(store.get(&secret_name(id)).map_err(|e| AppError::msg(format!("无法读取 API Key：{e}")))?
+                .ok_or_else(|| AppError::msg("系统凭据中找不到该模型的 API Key，请在设置中重新填写"))?),
+            "local" => local,
+            _ => None,
+        }
+    };
     to_resolved(&profile, api_key)
 }
 
 pub fn to_resolved(profile: &ModelProfile, api_key: Option<String>) -> Result<ResolvedProfile, AppError> {
+    let (_, harness) = normalize_kind_and_harness(&profile.provider_kind, &profile.harness)?;
+    let model_override = normalize_model_override(&profile.model);
+    let (endpoint_value, model_display) = match harness {
+        None => (endpoint(&profile.base_url)?, profile.model.clone()),
+        Some(kind) => {
+            let label = match &model_override {
+                Some(m) => format!("{} · {m}", kind.label()),
+                None => format!("{} (默认)", kind.label()),
+            };
+            (profile.base_url.trim().to_string(), label)
+        }
+    };
     Ok(ResolvedProfile {
         id: Some(profile.id),
         name: profile.name.clone(),
-        endpoint: endpoint(&profile.base_url)?,
-        model: profile.model.clone(),
+        harness,
+        model_override,
+        endpoint: endpoint_value,
+        model: model_display,
         api_key,
         temperature: profile.temperature,
         top_p: profile.top_p,
@@ -299,12 +471,26 @@ pub fn to_resolved(profile: &ModelProfile, api_key: Option<String>) -> Result<Re
 /// A profile built from unsaved form values (for "test connection" before saving).
 pub fn from_input(input: &ProfileInput, api_key: Option<String>) -> Result<ResolvedProfile, AppError> {
     validate(input)?;
+    let (_, harness) = normalize_kind_and_harness(&input.provider_kind, &input.harness)?;
+    let model_override = normalize_model_override(&input.model);
+    let (endpoint_value, model_display, resolved_key) = match harness {
+        None => (endpoint(&input.base_url)?, input.model.trim().to_string(), api_key),
+        Some(kind) => {
+            let label = match &model_override {
+                Some(m) => format!("{} · {m}", kind.label()),
+                None => format!("{} (默认)", kind.label()),
+            };
+            (input.base_url.trim().to_string(), label, None)
+        }
+    };
     Ok(ResolvedProfile {
         id: input.id,
         name: input.name.clone(),
-        endpoint: endpoint(&input.base_url)?,
-        model: input.model.trim().to_string(),
-        api_key,
+        harness,
+        model_override,
+        endpoint: endpoint_value,
+        model: model_display,
+        api_key: resolved_key,
         temperature: input.temperature,
         top_p: input.top_p,
         max_output_tokens: input.max_output_tokens as u32,
@@ -323,6 +509,8 @@ mod tests {
         ProfileInput {
             id: None,
             name: name.into(),
+            provider_kind: PROVIDER_OPENAI.into(),
+            harness: String::new(),
             base_url: "https://api.example.com/v1/".into(),
             model: "test-model".into(),
             temperature: 0.3,
@@ -381,6 +569,37 @@ mod tests {
         edit.api_key = Some(String::new());
         assert!(!save(&mut conn, &store, edit).unwrap().profile.has_key);
         assert!(resolve(&conn, &store, None).unwrap().api_key.is_none());
+    }
+
+    #[test]
+    fn harness_profiles_need_no_url_or_key_and_resolve_cleanly() {
+        let mut conn = db();
+        let store = MemoryStore::default();
+        let agy = ProfileInput {
+            name: "Antigravity".into(),
+            provider_kind: PROVIDER_HARNESS.into(),
+            harness: "antigravity".into(),
+            base_url: String::new(),
+            model: String::new(),
+            ..ProfileInput::default()
+        };
+        let saved = save(&mut conn, &store, agy).unwrap();
+        assert_eq!(saved.profile.provider_kind, PROVIDER_HARNESS);
+        assert_eq!(saved.profile.harness, "antigravity");
+        assert!(!saved.profile.has_key);
+        let resolved = resolve(&conn, &store, Some(saved.profile.id)).unwrap();
+        assert_eq!(resolved.harness, Some(HarnessKind::Antigravity));
+        assert_eq!(resolved.model_override, None);
+        assert_eq!(resolved.model, "Antigravity (默认)");
+
+        let custom_bad = ProfileInput {
+            name: "自定义".into(),
+            provider_kind: PROVIDER_HARNESS.into(),
+            harness: "custom".into(),
+            base_url: String::new(),
+            ..ProfileInput::default()
+        };
+        assert!(save(&mut conn, &store, custom_bad).is_err());
     }
 
     #[test]

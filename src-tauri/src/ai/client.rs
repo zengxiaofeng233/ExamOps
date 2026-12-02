@@ -228,6 +228,9 @@ impl Gateway {
         cancel: &CancellationToken,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> StreamOutcome {
+        if let Some(kind) = profile.harness {
+            return super::harness::stream(&self.http, profile, kind, messages, options, cancel, on_event).await;
+        }
         let started = Instant::now();
         let mut completion = Completion::default();
         let finish = |mut completion: Completion, error: Option<GatewayError>| {
@@ -332,6 +335,13 @@ impl Gateway {
         options: &ChatOptions,
         cancel: &CancellationToken,
     ) -> Result<Completion, GatewayError> {
+        if let Some(kind) = profile.harness {
+            let outcome = super::harness::stream(&self.http, profile, kind, messages, options, cancel, |_| {}).await;
+            return match outcome.error {
+                Some(error) => Err(error),
+                None => Ok(outcome.completion),
+            };
+        }
         let started = Instant::now();
         let mut attempt = 0;
         loop {
@@ -440,7 +450,7 @@ mod tests {
         assert!(next.omit_temperature);
         assert!(next.adjust("some other error").is_none());
         let profile = super::super::profiles::ResolvedProfile {
-            id: None, name: "t".into(), endpoint: "http://x/chat/completions".into(), model: "m".into(), api_key: None,
+            id: None, name: "t".into(), harness: None, model_override: None, endpoint: "http://x/chat/completions".into(), model: "m".into(), api_key: None,
             temperature: 0.3, top_p: Some(0.9), max_output_tokens: 512, context_window: 8000, timeout_secs: 30, json_mode: true,
         };
         let body = Gateway::body(&profile, &[ChatMessage::user("hi")], &ChatOptions { json: true, ..Default::default() }, true, next);
@@ -453,7 +463,7 @@ mod tests {
 
     fn profile(endpoint: String, timeout_secs: u64) -> super::super::profiles::ResolvedProfile {
         super::super::profiles::ResolvedProfile {
-            id: None, name: "t".into(), endpoint, model: "m".into(), api_key: Some("sk-test".into()),
+            id: None, name: "t".into(), harness: None, model_override: None, endpoint, model: "m".into(), api_key: Some("sk-test".into()),
             temperature: 0.3, top_p: None, max_output_tokens: 64, context_window: 8000, timeout_secs, json_mode: false,
         }
     }

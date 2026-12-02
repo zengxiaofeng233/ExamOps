@@ -4,10 +4,12 @@
 
 pub mod client;
 pub mod error;
+pub mod harness;
 pub mod json;
 pub mod profiles;
 pub mod sse;
 pub mod tokens;
+pub mod workbuddy;
 
 use crate::error::AppResult;
 use crate::security::SecretStore;

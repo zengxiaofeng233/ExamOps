@@ -848,8 +848,8 @@ mod tests {
         let (paths, mut conn) = test_support::course_with_document();
         let ai = AiState::new(Arc::new(MemoryStore::default()));
         profiles::save(&mut conn, ai.secrets.as_ref(), profiles::ProfileInput {
-            id: None, name: "Mock".into(), base_url: server.url(), model: "m".into(), temperature: 0.2, top_p: None,
-            max_output_tokens: 512, context_window: 16000, timeout_secs: 10, json_mode: false, api_key: None,
+            name: "Mock".into(), base_url: server.url(), model: "m".into(), temperature: 0.2,
+            max_output_tokens: 512, context_window: 16000, timeout_secs: 10, ..Default::default()
         }).unwrap();
         let chapter = section(&conn, "第二章 导数");
         let conversation = start(&conn, learn(Some(chapter), None), context::ContextMode::Auto).unwrap();

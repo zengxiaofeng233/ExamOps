@@ -20,8 +20,8 @@ fn setup(server: &MockServer) -> Setup {
     let (paths, mut conn) = test_support::course_with_document();
     let ai = AiState::new(Arc::new(MemoryStore::default()));
     profiles::save(&mut conn, ai.secrets.as_ref(), profiles::ProfileInput {
-        id: None, name: "Mock".into(), base_url: server.url(), model: "mock-quiz".into(), temperature: 0.2, top_p: None,
-        max_output_tokens: 1024, context_window: 16000, timeout_secs: 10, json_mode: true, api_key: None,
+        name: "Mock".into(), base_url: server.url(), model: "mock-quiz".into(), temperature: 0.2,
+        max_output_tokens: 1024, context_window: 16000, timeout_secs: 10, json_mode: true, ..Default::default()
     })
     .unwrap();
     let chapter: i64 = conn.query_row("SELECT id FROM document_sections WHERE title = '第二章 导数'", [], |r| r.get(0)).unwrap();

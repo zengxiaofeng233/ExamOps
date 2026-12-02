@@ -117,6 +117,7 @@ fn main() {
             commands::ai::set_default_model_profile,
             commands::ai::test_model_profile,
             commands::ai::fetch_available_models,
+            commands::ai::detect_harnesses,
             commands::ai::get_ai_usage,
             commands::ai::list_conversations,
             commands::ai::create_conversation,

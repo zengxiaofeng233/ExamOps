@@ -1,8 +1,32 @@
 // Mirrors src-tauri/src/ai/*, context/mod.rs and tutor/*
 
+export type ProviderKind = 'openai_compat' | 'harness'
+
+export type HarnessId =
+  | 'antigravity'
+  | 'workbuddy'
+  | 'codex'
+  | 'claude'
+  | 'dsh'
+  | 'opencode'
+  | 'kimi'
+  | 'custom'
+
+export interface HarnessStatus {
+  id: HarnessId
+  label: string
+  description: string
+  available: boolean
+  ready: boolean
+  binary_path: string | null
+  detail: string
+}
+
 export interface ModelProfile {
   id: number
   name: string
+  provider_kind: ProviderKind
+  harness: string
   base_url: string
   model: string
   temperature: number
@@ -23,6 +47,8 @@ export interface ModelProfile {
 export interface ProfileInput {
   id: number | null
   name: string
+  provider_kind?: ProviderKind
+  harness?: string
   base_url: string
   model: string
   temperature: number
@@ -37,6 +63,8 @@ export interface ProfileInput {
 
 export interface ModelListInput {
   id: number | null
+  provider_kind?: ProviderKind
+  harness?: string
   base_url: string
   api_key: string | null
   timeout_secs: number
