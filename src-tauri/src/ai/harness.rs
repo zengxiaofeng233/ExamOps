@@ -9,6 +9,7 @@ use super::client::{ChatMessage, ChatOptions, Completion, StreamEvent, StreamOut
 use super::error::GatewayError;
 use super::profiles::{HarnessKind, ResolvedProfile};
 use super::workbuddy;
+use super::workbuddy_cli;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use regex::Regex;
 use serde::Serialize;
@@ -26,7 +27,7 @@ use std::os::windows::process::CommandExt;
 use std::sync::OnceLock;
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(windows)]
@@ -46,7 +47,7 @@ pub struct HarnessStatus {
 }
 
 #[derive(Debug, Clone)]
-pub struct ResolvedCli {
+pub(crate) struct ResolvedCli {
     pub bin: PathBuf,
     pub prefix_args: Vec<String>,
     pub env: HashMap<String, String>,
@@ -74,7 +75,7 @@ impl Drop for TempRunDir {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("USERPROFILE")
@@ -87,11 +88,101 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-fn path_dirs() -> Vec<PathBuf> {
+pub(crate) fn path_dirs() -> Vec<PathBuf> {
     let raw = std::env::var_os("PATH")
         .or_else(|| std::env::var_os("Path"))
         .unwrap_or_default();
-    std::env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect()
+    std::env::split_paths(&raw)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+/// npm and other package-manager shims are often installed in directories that
+/// are absent from the PATH inherited by a desktop application (especially when
+/// ExamOps is launched from Explorer rather than a terminal).
+pub(crate) fn package_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = path_dirs();
+    for key in [
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+    ] {
+        if let Some(base) = std::env::var_os(key).map(PathBuf::from) {
+            for suffix in ["npm", "nodejs", "node"] {
+                dirs.push(base.join(suffix));
+            }
+        }
+    }
+    if let Some(home) = home_dir() {
+        for suffix in [".npm-global/bin", ".bun/bin", ".local/bin", "scoop/shims"] {
+            dirs.push(home.join(suffix));
+        }
+    }
+    dirs.into_iter().fold(Vec::new(), |mut unique, dir| {
+        if !unique.contains(&dir) {
+            unique.push(dir);
+        }
+        unique
+    })
+}
+
+/// Microsoft Store packages live in versioned, access-restricted directories.
+/// Enumerating by package prefix avoids relying on desktop PATH aliases.
+#[cfg(windows)]
+fn windows_apps_roots() -> Vec<PathBuf> {
+    let Some(base) = std::env::var_os("ProgramFiles").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let root = base.join("WindowsApps");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    entries.flatten().map(|entry| entry.path()).collect()
+}
+
+#[cfg(windows)]
+fn npm_package_cli(dir: &Path, package: &str, bin_key: &str) -> Option<ResolvedCli> {
+    let pkg = dir.join("node_modules").join(package);
+    for candidate in [
+        pkg.join("bin").join(format!("{bin_key}.exe")),
+        pkg.join(format!("{bin_key}.exe")),
+    ] {
+        if candidate.is_file() {
+            return Some(ResolvedCli {
+                bin: candidate,
+                prefix_args: Vec::new(),
+                env: HashMap::new(),
+            });
+        }
+    }
+    if let Some(cli) = resolve_npm_node_bin(&pkg, bin_key) {
+        return Some(cli);
+    }
+    let Ok(entries) = std::fs::read_dir(pkg.join("node_modules")) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(&format!("{bin_key}-win32-"))
+            && !name.starts_with(&format!("{bin_key}-windows-"))
+        {
+            continue;
+        }
+        for candidate in [
+            entry.path().join(format!("{bin_key}.exe")),
+            entry.path().join("bin").join(format!("{bin_key}.exe")),
+        ] {
+            if candidate.is_file() {
+                return Some(ResolvedCli {
+                    bin: candidate,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
+            }
+        }
+    }
+    None
 }
 
 pub fn find_on_path(binary_name: &str) -> Option<PathBuf> {
@@ -100,8 +191,13 @@ pub fn find_on_path(binary_name: &str) -> Option<PathBuf> {
 
 fn description_of(kind: HarnessKind) -> &'static str {
     match kind {
-        HarnessKind::Antigravity => "使用本机 Antigravity CLI（agy）已登录的 Google 账号免费/免 API 调用",
-        HarnessKind::Workbuddy => "连接正在运行的腾讯 WorkBuddy / WorkBuddy AI 桌面端，复用桌面登录态",
+        HarnessKind::Antigravity => {
+            "使用本机 Antigravity CLI（agy）已登录的 Google 账号免费/免 API 调用"
+        }
+        HarnessKind::Workbuddy => {
+            "连接正在运行的腾讯 WorkBuddy / WorkBuddy AI 桌面端，复用桌面登录态（旧版兼容）"
+        }
+        HarnessKind::WorkbuddyCli => "通过官方 ACP 协议调用独立 WorkBuddy Code CLI，无需启动桌面端",
         HarnessKind::Codex => "使用本机 OpenAI Codex（ChatGPT 订阅或本机配置）直接回答问题",
         HarnessKind::Claude => "使用本机 Claude Code CLI（Claude Pro / Max 订阅）回答问题",
         HarnessKind::Dsh => "连接本机 DeepSeek Harness 桌面端无头会话",
@@ -175,15 +271,24 @@ pub fn discover_cli(kind: HarnessKind, custom: Option<&str>) -> Result<ResolvedC
             return parse_custom_command(raw);
         }
         let direct = PathBuf::from(raw.trim_matches('"'));
+        if kind == HarnessKind::WorkbuddyCli {
+            return workbuddy_cli::resolve_path(&direct);
+        }
         if direct.is_file() {
-            if kind == HarnessKind::Dsh && direct.file_name().and_then(|n| n.to_str()) == Some("DeepSeek Harness.exe") {
+            if kind == HarnessKind::Dsh
+                && direct.file_name().and_then(|n| n.to_str()) == Some("DeepSeek Harness.exe")
+            {
                 if let Some(parent) = direct.parent() {
                     if let Some(dsh) = dsh_from_app_dir(parent) {
                         return Ok(dsh);
                     }
                 }
             }
-            return Ok(ResolvedCli { bin: direct, prefix_args: Vec::new(), env: HashMap::new() });
+            return Ok(ResolvedCli {
+                bin: direct,
+                prefix_args: Vec::new(),
+                env: HashMap::new(),
+            });
         }
         return Err(format!("指定的 {} 程序路径不存在：{raw}", kind.label()));
     }
@@ -193,22 +298,23 @@ pub fn discover_cli(kind: HarnessKind, custom: Option<&str>) -> Result<ResolvedC
             "未检测到 Antigravity CLI（agy），请先安装 agy 并完成登录，或手动填写 agy 路径".into()
         }),
         HarnessKind::Codex => find_codex().ok_or_else(|| {
-            "未检测到 Codex（支持 PATH、npm @openai/codex 或 Microsoft Store 版 Codex）".into()
+            "未检测到 Codex。请运行 `npm install -g @openai/codex`，再运行 `codex login`；也可安装 Codex 桌面版".into()
         }),
         HarnessKind::Claude => find_claude().ok_or_else(|| {
-            "未检测到 Claude Code（claude），请先安装 Claude Code CLI".into()
+            "未检测到 Claude Code。请运行 `npm install -g @anthropic-ai/claude-code`，再运行 `claude` 完成登录".into()
         }),
         HarnessKind::Dsh => find_dsh().ok_or_else(|| {
             "未检测到 DeepSeek Harness，请先安装 DeepSeek Harness 桌面端".into()
         }),
         HarnessKind::Opencode => find_opencode().ok_or_else(|| {
-            "未检测到 OpenCode（opencode），请先安装 OpenCode CLI".into()
+            "未检测到 OpenCode。请运行 `npm install -g opencode-ai`，再运行 `opencode auth login` 或配置模型服务商".into()
         }),
         HarnessKind::Kimi => find_kimi().ok_or_else(|| {
             "未检测到 Kimi Code（kimi），请先安装 Kimi Code CLI".into()
         }),
         HarnessKind::Custom => Err("自定义命令 Harness 请填写启动命令".into()),
         HarnessKind::Workbuddy => Err("WorkBuddy 通过桌面控制通道连接".into()),
+        HarnessKind::WorkbuddyCli => workbuddy_cli::discover(custom),
     }
 }
 
@@ -244,33 +350,90 @@ fn find_antigravity() -> Option<ResolvedCli> {
 fn find_codex() -> Option<ResolvedCli> {
     #[cfg(windows)]
     {
-        let dirs = path_dirs();
+        let dirs = package_bin_dirs();
         for dir in &dirs {
             let exe = dir.join("codex.exe");
             if exe.is_file() {
-                return Some(ResolvedCli { bin: exe, prefix_args: Vec::new(), env: HashMap::new() });
+                return Some(ResolvedCli {
+                    bin: exe,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
+            }
+        }
+        // The desktop app downloads a versioned native CLI into LocalAppData.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let bin_root = local.join("OpenAI").join("Codex").join("bin");
+            if let Ok(entries) = std::fs::read_dir(&bin_root) {
+                let mut versions: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+                versions.sort();
+                for version in versions.into_iter().rev() {
+                    let exe = version.join("codex.exe");
+                    if exe.is_file() {
+                        return Some(ResolvedCli {
+                            bin: exe,
+                            prefix_args: Vec::new(),
+                            env: HashMap::new(),
+                        });
+                    }
+                }
+            }
+        }
+        // Microsoft Store / desktop package (OpenAI.Codex_<version>_x64__...).
+        let mut store_roots = windows_apps_roots();
+        store_roots.sort();
+        for root in store_roots.into_iter().rev() {
+            if !root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("OpenAI.Codex_"))
+            {
+                continue;
+            }
+            let exe = root.join("app").join("resources").join("codex.exe");
+            if exe.is_file() {
+                return Some(ResolvedCli {
+                    bin: exe,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
             }
         }
         // npm global @openai/codex vendor binary
         for dir in &dirs {
+            if let Some(cli) = npm_package_cli(dir, "@openai/codex", "codex") {
+                return Some(cli);
+            }
             if !dir.join("codex.cmd").is_file() {
                 continue;
             }
             for scope in [
-                dir.join("node_modules").join("@openai").join("codex").join("node_modules").join("@openai"),
+                dir.join("node_modules")
+                    .join("@openai")
+                    .join("codex")
+                    .join("node_modules")
+                    .join("@openai"),
                 dir.join("node_modules").join("@openai"),
             ] {
-                let Ok(entries) = std::fs::read_dir(&scope) else { continue };
+                let Ok(entries) = std::fs::read_dir(&scope) else {
+                    continue;
+                };
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
                     if !name.starts_with("codex-win32-") {
                         continue;
                     }
-                    let Ok(targets) = std::fs::read_dir(entry.path().join("vendor")) else { continue };
+                    let Ok(targets) = std::fs::read_dir(entry.path().join("vendor")) else {
+                        continue;
+                    };
                     for target in targets.flatten() {
                         let exe = target.path().join("bin").join("codex.exe");
                         if exe.is_file() {
-                            return Some(ResolvedCli { bin: exe, prefix_args: Vec::new(), env: HashMap::new() });
+                            return Some(ResolvedCli {
+                                bin: exe,
+                                prefix_args: Vec::new(),
+                                env: HashMap::new(),
+                            });
                         }
                     }
                 }
@@ -283,11 +446,17 @@ fn find_codex() -> Option<ResolvedCli> {
         if let Some(cfg_dir) = codex_home {
             if let Ok(raw) = std::fs::read_to_string(cfg_dir.join("config.toml")) {
                 let normalized = raw.replace("\\\\", "\\");
-                if let Ok(re) = Regex::new(r"[A-Za-z]:\\[^'\x22\r\n]*?\\OpenAI\.Codex_[^\\'\x22\r\n]+\\app\\resources\\") {
+                if let Ok(re) = Regex::new(
+                    r"[A-Za-z]:\\[^'\x22\r\n]*?\\OpenAI\.Codex_[^\\'\x22\r\n]+\\app\\resources\\",
+                ) {
                     if let Some(m) = re.find(&normalized) {
                         let exe = PathBuf::from(m.as_str()).join("codex.exe");
                         if exe.is_file() {
-                            return Some(ResolvedCli { bin: exe, prefix_args: Vec::new(), env: HashMap::new() });
+                            return Some(ResolvedCli {
+                                bin: exe,
+                                prefix_args: Vec::new(),
+                                env: HashMap::new(),
+                            });
                         }
                     }
                 }
@@ -316,23 +485,38 @@ fn find_codex() -> Option<ResolvedCli> {
             exe.is_file().then_some(exe)
         });
         if let Some(exe) = store {
-            return Some(ResolvedCli { bin: exe.clone(), prefix_args: Vec::new(), env: HashMap::new() });
+            return Some(ResolvedCli {
+                bin: exe.clone(),
+                prefix_args: Vec::new(),
+                env: HashMap::new(),
+            });
         }
         None
     }
     #[cfg(not(windows))]
     {
         if let Some(bin) = find_on_path("codex") {
-            return Some(ResolvedCli { bin, prefix_args: Vec::new(), env: HashMap::new() });
+            return Some(ResolvedCli {
+                bin,
+                prefix_args: Vec::new(),
+                env: HashMap::new(),
+            });
         }
         #[cfg(target_os = "macos")]
         if let Some(home) = home_dir() {
             for root in [PathBuf::from("/Applications"), home.join("Applications")] {
                 for app in ["ChatGPT.app", "Codex.app"] {
                     let res = root.join(app).join("Contents").join("Resources");
-                    for rel in [res.join("codex-cli").join("bin").join("codex"), res.join("codex")] {
+                    for rel in [
+                        res.join("codex-cli").join("bin").join("codex"),
+                        res.join("codex"),
+                    ] {
                         if rel.is_file() {
-                            return Some(ResolvedCli { bin: rel, prefix_args: Vec::new(), env: HashMap::new() });
+                            return Some(ResolvedCli {
+                                bin: rel,
+                                prefix_args: Vec::new(),
+                                env: HashMap::new(),
+                            });
                         }
                     }
                 }
@@ -348,42 +532,76 @@ fn find_claude() -> Option<ResolvedCli> {
         if let Some(home) = home_dir() {
             let native = home.join(".local").join("bin").join("claude.exe");
             if native.is_file() {
-                return Some(ResolvedCli { bin: native, prefix_args: Vec::new(), env: HashMap::new() });
+                return Some(ResolvedCli {
+                    bin: native,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
             }
         }
-        let dirs = path_dirs();
+        let dirs = package_bin_dirs();
         for dir in &dirs {
+            if let Some(cli) = npm_package_cli(dir, "@anthropic-ai/claude-code", "claude") {
+                return Some(cli);
+            }
             let s = dir.to_string_lossy().to_ascii_lowercase();
             if s.ends_with("\\windowsapps") || s.ends_with("\\windowsapps\\") {
                 continue;
             }
             let exe = dir.join("claude.exe");
             if exe.is_file() {
-                return Some(ResolvedCli { bin: exe, prefix_args: Vec::new(), env: HashMap::new() });
+                return Some(ResolvedCli {
+                    bin: exe,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
             }
         }
         for dir in &dirs {
             if !dir.join("claude.cmd").is_file() {
                 continue;
             }
-            let main_pkg = dir.join("node_modules").join("@anthropic-ai").join("claude-code");
-            for candidate in [main_pkg.join("bin").join("claude.exe"), main_pkg.join("claude.exe")] {
+            let main_pkg = dir
+                .join("node_modules")
+                .join("@anthropic-ai")
+                .join("claude-code");
+            for candidate in [
+                main_pkg.join("bin").join("claude.exe"),
+                main_pkg.join("claude.exe"),
+            ] {
                 if candidate.is_file() {
-                    return Some(ResolvedCli { bin: candidate, prefix_args: Vec::new(), env: HashMap::new() });
+                    return Some(ResolvedCli {
+                        bin: candidate,
+                        prefix_args: Vec::new(),
+                        env: HashMap::new(),
+                    });
                 }
             }
             for scope in [
                 main_pkg.join("node_modules").join("@anthropic-ai"),
                 dir.join("node_modules").join("@anthropic-ai"),
             ] {
-                let Ok(entries) = std::fs::read_dir(&scope) else { continue };
+                let Ok(entries) = std::fs::read_dir(&scope) else {
+                    continue;
+                };
                 for entry in entries.flatten() {
-                    if !entry.file_name().to_string_lossy().starts_with("claude-code-win32-") {
+                    if !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("claude-code-win32-")
+                    {
                         continue;
                     }
-                    for candidate in [entry.path().join("claude.exe"), entry.path().join("bin").join("claude.exe")] {
+                    for candidate in [
+                        entry.path().join("claude.exe"),
+                        entry.path().join("bin").join("claude.exe"),
+                    ] {
                         if candidate.is_file() {
-                            return Some(ResolvedCli { bin: candidate, prefix_args: Vec::new(), env: HashMap::new() });
+                            return Some(ResolvedCli {
+                                bin: candidate,
+                                prefix_args: Vec::new(),
+                                env: HashMap::new(),
+                            });
                         }
                     }
                 }
@@ -399,10 +617,18 @@ fn find_claude() -> Option<ResolvedCli> {
         if let Some(home) = home_dir() {
             let local = home.join(".local").join("bin").join("claude");
             if local.is_file() {
-                return Some(ResolvedCli { bin: local, prefix_args: Vec::new(), env: HashMap::new() });
+                return Some(ResolvedCli {
+                    bin: local,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
             }
         }
-        find_on_path("claude").map(|bin| ResolvedCli { bin, prefix_args: Vec::new(), env: HashMap::new() })
+        find_on_path("claude").map(|bin| ResolvedCli {
+            bin,
+            prefix_args: Vec::new(),
+            env: HashMap::new(),
+        })
     }
 }
 
@@ -499,35 +725,79 @@ fn find_dsh() -> Option<ResolvedCli> {
 fn find_opencode() -> Option<ResolvedCli> {
     #[cfg(windows)]
     {
-        let dirs = path_dirs();
+        let dirs = package_bin_dirs();
         for dir in &dirs {
             let exe = dir.join("opencode.exe");
             if exe.is_file() {
-                return Some(ResolvedCli { bin: exe, prefix_args: Vec::new(), env: HashMap::new() });
+                return Some(ResolvedCli {
+                    bin: exe,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
             }
         }
         if let Some(home) = home_dir() {
             let exe = home.join(".opencode").join("bin").join("opencode.exe");
             if exe.is_file() {
-                return Some(ResolvedCli { bin: exe, prefix_args: Vec::new(), env: HashMap::new() });
+                return Some(ResolvedCli {
+                    bin: exe,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
+            }
+        }
+        // OpenCode Desktop ships its full headless CLI under resources/.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            for exe in [
+                local
+                    .join("Programs")
+                    .join("@opencodedesktop")
+                    .join("resources")
+                    .join("opencode-cli.exe"),
+                local.join("opencode").join("bin").join("opencode.exe"),
+            ] {
+                if exe.is_file() {
+                    return Some(ResolvedCli {
+                        bin: exe,
+                        prefix_args: Vec::new(),
+                        env: HashMap::new(),
+                    });
+                }
             }
         }
         for dir in &dirs {
+            if let Some(cli) = npm_package_cli(dir, "opencode-ai", "opencode") {
+                return Some(cli);
+            }
             if !dir.join("opencode.cmd").is_file() {
                 continue;
             }
             let pkg = dir.join("node_modules").join("opencode-ai");
             let direct = pkg.join("bin").join("opencode.exe");
             if direct.is_file() {
-                return Some(ResolvedCli { bin: direct, prefix_args: Vec::new(), env: HashMap::new() });
+                return Some(ResolvedCli {
+                    bin: direct,
+                    prefix_args: Vec::new(),
+                    env: HashMap::new(),
+                });
             }
             for scope in [pkg.join("node_modules"), dir.join("node_modules")] {
-                let Ok(entries) = std::fs::read_dir(&scope) else { continue };
+                let Ok(entries) = std::fs::read_dir(&scope) else {
+                    continue;
+                };
                 for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with("opencode-windows-") {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("opencode-windows-")
+                    {
                         let exe = entry.path().join("bin").join("opencode.exe");
                         if exe.is_file() {
-                            return Some(ResolvedCli { bin: exe, prefix_args: Vec::new(), env: HashMap::new() });
+                            return Some(ResolvedCli {
+                                bin: exe,
+                                prefix_args: Vec::new(),
+                                env: HashMap::new(),
+                            });
                         }
                     }
                 }
@@ -538,12 +808,20 @@ fn find_opencode() -> Option<ResolvedCli> {
     #[cfg(not(windows))]
     {
         if let Some(bin) = find_on_path("opencode") {
-            return Some(ResolvedCli { bin, prefix_args: Vec::new(), env: HashMap::new() });
+            return Some(ResolvedCli {
+                bin,
+                prefix_args: Vec::new(),
+                env: HashMap::new(),
+            });
         }
         home_dir()
             .map(|h| h.join(".opencode").join("bin").join("opencode"))
             .filter(|p| p.is_file())
-            .map(|bin| ResolvedCli { bin, prefix_args: Vec::new(), env: HashMap::new() })
+            .map(|bin| ResolvedCli {
+                bin,
+                prefix_args: Vec::new(),
+                env: HashMap::new(),
+            })
     }
 }
 
@@ -825,7 +1103,11 @@ pub fn build_prompt(
 }
 
 /// Lists models from a harness when supported (e.g. `agy models`), else returns helpful hints.
-pub async fn list_models(kind: HarnessKind, custom_path: Option<&str>, timeout_secs: u64) -> Result<Vec<String>, GatewayError> {
+pub async fn list_models(
+    kind: HarnessKind,
+    custom_path: Option<&str>,
+    timeout_secs: u64,
+) -> Result<Vec<String>, GatewayError> {
     match kind {
         HarnessKind::Antigravity => {
             let cli = discover_cli(kind, custom_path).map_err(GatewayError::Harness)?;
@@ -833,15 +1115,25 @@ pub async fn list_models(kind: HarnessKind, custom_path: Option<&str>, timeout_s
             cmd.args(&cli.prefix_args).arg("models");
             #[cfg(windows)]
             cmd.creation_flags(CREATE_NO_WINDOW);
-            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(5, 30)), cmd.output()).await {
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(5, 30)), cmd.output())
+                    .await
+            {
                 if out.status.success() {
                     let text = String::from_utf8_lossy(&out.stdout);
                     let mut models: Vec<String> = text
                         .lines()
                         .map(str::trim)
-                        .filter(|l| !l.is_empty() && !l.starts_with("Fetching") && !l.starts_with("Available"))
+                        .filter(|l| {
+                            !l.is_empty()
+                                && !l.starts_with("Fetching")
+                                && !l.starts_with("Available")
+                        })
                         .filter_map(|l| l.split_whitespace().next())
-                        .filter(| tok | tok.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+                        .filter(|tok| {
+                            tok.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        })
                         .map(str::to_string)
                         .collect();
                     if !models.is_empty() {
@@ -853,8 +1145,34 @@ pub async fn list_models(kind: HarnessKind, custom_path: Option<&str>, timeout_s
             }
             Ok(vec!["flash".into(), "pro".into(), "flash_lite".into()])
         }
-        HarnessKind::Codex => Ok(vec!["gpt-5-codex".into(), "gpt-5".into(), "o3".into(), "o4-mini".into()]),
-        HarnessKind::Claude => Ok(vec!["sonnet".into(), "opus".into(), "haiku".into()]),
+        HarnessKind::Codex | HarnessKind::Claude => Ok(Vec::new()),
+        HarnessKind::Opencode => {
+            let cli = discover_cli(kind, custom_path).map_err(GatewayError::Harness)?;
+            let mut cmd = tokio::process::Command::new(&cli.bin);
+            cmd.args(&cli.prefix_args).args(["models"]).envs(&cli.env);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(timeout_secs.clamp(5, 30)),
+                cmd.output(),
+            )
+            .await
+            {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let models: Vec<String> = text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && line.contains('/'))
+                        .map(str::to_string)
+                        .collect();
+                    if !models.is_empty() {
+                        return Ok(models);
+                    }
+                }
+            }
+            Ok(Vec::new())
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -897,9 +1215,30 @@ pub async fn stream(
         Ok(m) => m,
         Err(e) => return finish(Completion::default(), Some(e)),
     };
-    let all_images: Vec<PathBuf> = image_map.iter().flat_map(|(_, files)| files.clone()).collect();
+    let all_images: Vec<PathBuf> = image_map
+        .iter()
+        .flat_map(|(_, files)| files.clone())
+        .collect();
     let custom_path = (!profile.endpoint.trim().is_empty()).then_some(profile.endpoint.as_str());
     let model_override = profile.model_override.as_deref();
+
+    if kind == HarnessKind::WorkbuddyCli {
+        let cli = match discover_cli(kind, custom_path) {
+            Ok(cli) => cli,
+            Err(msg) => return finish(Completion::default(), Some(GatewayError::Harness(msg))),
+        };
+        let prompt = build_prompt(messages, options, &image_map, false);
+        return workbuddy_cli::stream(
+            cli,
+            model_override,
+            &prompt,
+            &temp_dir.path,
+            profile.timeout_secs,
+            cancel,
+            on_event,
+        )
+        .await;
+    }
 
     if kind == HarnessKind::Workbuddy {
         let prompt = build_prompt(messages, options, &image_map, false);
@@ -985,7 +1324,9 @@ pub async fn stream(
                 args.extend(["--model".into(), m.into()]);
             }
             if all_images.is_empty() {
-                args.extend(["--tools".into(), String::new()]);
+                // `--tools=` must stay a single argv item. With `--tools`, "",
+                // Claude consumes the following prompt as the tool-list value.
+                args.push("--tools=".into());
             } else {
                 args.extend([
                     "--tools".into(),
@@ -1029,7 +1370,7 @@ pub async fn stream(
         HarnessKind::Custom => {
             stdin_payload = Some(prompt);
         }
-        HarnessKind::Workbuddy => unreachable!(),
+        HarnessKind::Workbuddy | HarnessKind::WorkbuddyCli => unreachable!(),
     }
 
     let mut command = tokio::process::Command::new(&cli.bin);
@@ -1037,7 +1378,11 @@ pub async fn stream(
         .args(&args)
         .current_dir(&temp_dir.path)
         .envs(&env_overrides)
-        .stdin(if stdin_payload.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdin(if stdin_payload.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -1130,7 +1475,8 @@ pub async fn stream(
                         Err(err) => {
                             let valid_up_to = err.valid_up_to();
                             if valid_up_to > 0 {
-                                let valid = std::str::from_utf8(&pending[..valid_up_to]).unwrap_or("");
+                                let valid =
+                                    std::str::from_utf8(&pending[..valid_up_to]).unwrap_or("");
                                 on_event(StreamEvent::Text(valid));
                                 completion.text.push_str(valid);
                                 pending.drain(..valid_up_to);
@@ -1157,10 +1503,17 @@ pub async fn stream(
                     let _ = child.kill().await;
                     break Err(GatewayError::Timeout);
                 }
-                Ok(Err(e)) => break Err(GatewayError::Harness(format!("读取 {} 输出失败：{e}", kind.label()))),
+                Ok(Err(e)) => {
+                    break Err(GatewayError::Harness(format!(
+                        "读取 {} 输出失败：{e}",
+                        kind.label()
+                    )))
+                }
                 Ok(Ok(None)) => break Ok(()),
                 Ok(Ok(Some(line))) => {
-                    if let Err(err) = parse_json_line(kind, &line, &mut state, &mut completion, &mut on_event) {
+                    if let Err(err) =
+                        parse_json_line(kind, &line, &mut state, &mut completion, &mut on_event)
+                    {
                         kill_process_tree(pid);
                         let _ = child.kill().await;
                         break Err(err);
@@ -1197,7 +1550,10 @@ pub async fn stream(
         return finish(
             completion,
             Some(GatewayError::Harness(if !exit_ok {
-                format!("{} 异常退出（代码 {code}），请确认已在终端或桌面端登录该工具", kind.label())
+                format!(
+                    "{} 异常退出（代码 {code}），请确认已在终端或桌面端登录该工具",
+                    kind.label()
+                )
             } else {
                 format!("{} 未返回任何回答内容", kind.label())
             })),
@@ -1264,8 +1620,7 @@ fn parse_json_line(
     };
 
     match kind {
-        HarnessKind::Antigravity => {
-            match event.get("event").and_then(Value::as_str) {
+        HarnessKind::Antigravity => match event.get("event").and_then(Value::as_str) {
                 Some("step_update") => {
                     if let Some(step) = event.get("step_update") {
                         match step.get("step_type").and_then(Value::as_str) {
@@ -1291,9 +1646,13 @@ fn parse_json_line(
                 }
                 Some("result") => {
                     if let Some(res) = event.get("result") {
-                        let status = res.get("status").and_then(Value::as_str).unwrap_or("SUCCESS");
+                    let status = res
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("SUCCESS");
                         if status != "SUCCESS" {
-                            let msg = extract_error_field(res.get("error")).unwrap_or_else(|| format!("执行状态：{status}"));
+                        let msg = extract_error_field(res.get("error"))
+                            .unwrap_or_else(|| format!("执行状态：{status}"));
                             state.explicit_error = Some(msg);
                         } else if completion.text.is_empty() {
                             if let Some(full) = res.get("response").and_then(Value::as_str) {
@@ -1303,14 +1662,17 @@ fn parse_json_line(
                     }
                 }
                 _ => {}
-            }
-        }
+        },
         HarnessKind::Codex => {
             let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
             match ev_type {
                 "item.updated" | "item.completed" | "item.started" => {
                     if let Some(item) = event.get("item") {
-                        let item_id = item.get("id").and_then(Value::as_str).unwrap_or("default").to_string();
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("default")
+                            .to_string();
                         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                         if item_type == "agent_message" {
                             if let Some(full) = item.get("text").and_then(Value::as_str) {
@@ -1322,7 +1684,8 @@ fn parse_json_line(
                             }
                         } else if item_type == "reasoning" {
                             if let Some(full) = item.get("text").and_then(Value::as_str) {
-                                let prev = state.codex_reasoning.get(&item_id).copied().unwrap_or(0);
+                                let prev =
+                                    state.codex_reasoning.get(&item_id).copied().unwrap_or(0);
                                 if full.len() > prev && full.is_char_boundary(prev) {
                                     emit_reasoning(&full[prev..], completion, on_event);
                                     state.codex_reasoning.insert(item_id, full.len());
@@ -1364,7 +1727,9 @@ fn parse_json_line(
                 }
                 "assistant" => {
                     if completion.text.is_empty() {
-                        if let Some(arr) = event.pointer("/message/content").and_then(Value::as_array) {
+                        if let Some(arr) =
+                            event.pointer("/message/content").and_then(Value::as_array)
+                        {
                             for block in arr {
                                 if block.get("type").and_then(Value::as_str) == Some("text") {
                                     if let Some(t) = block.get("text").and_then(Value::as_str) {
@@ -1377,7 +1742,10 @@ fn parse_json_line(
                 }
                 "result" => {
                     if event.get("is_error").and_then(Value::as_bool) == Some(true) {
-                        let msg = event.get("result").and_then(Value::as_str).unwrap_or("Claude Code 执行失败");
+                        let msg = event
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Claude Code 执行失败");
                         state.explicit_error = Some(msg.to_string());
                     } else if completion.text.is_empty() {
                         if let Some(res) = event.get("result").and_then(Value::as_str) {
@@ -1392,15 +1760,29 @@ fn parse_json_line(
             let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
             match ev_type {
                 "text_delta" | "delta" => {
-                    if let Some(t) = event.get("text").or_else(|| event.get("delta")).and_then(Value::as_str) {
+                    if let Some(t) = event
+                        .get("text")
+                        .or_else(|| event.get("delta"))
+                        .and_then(Value::as_str)
+                    {
                         emit_text(t, state, completion, on_event);
                     }
                 }
                 "final" => {
                     if event.pointer("/reason/kind").and_then(Value::as_str) == Some("error") {
-                        let code = event.pointer("/reason/error/code").and_then(Value::as_str).unwrap_or("");
-                        let msg = event.pointer("/reason/error/message").and_then(Value::as_str).unwrap_or("DeepSeek Harness 失败");
-                        state.explicit_error = Some(if code.is_empty() { msg.to_string() } else { format!("{code}: {msg}") });
+                        let code = event
+                            .pointer("/reason/error/code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let msg = event
+                            .pointer("/reason/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("DeepSeek Harness 失败");
+                        state.explicit_error = Some(if code.is_empty() {
+                            msg.to_string()
+                        } else {
+                            format!("{code}: {msg}")
+                        });
                     } else if completion.text.is_empty() {
                         if let Some(t) = event.get("text").and_then(Value::as_str) {
                             emit_text(t, state, completion, on_event);
@@ -1415,8 +1797,7 @@ fn parse_json_line(
                 _ => {}
             }
         }
-        HarnessKind::Opencode => {
-            match event.get("type").and_then(Value::as_str) {
+        HarnessKind::Opencode => match event.get("type").and_then(Value::as_str) {
                 Some("text") => {
                     if let Some(t) = event.pointer("/part/text").and_then(Value::as_str) {
                         emit_text(t, state, completion, on_event);
@@ -1432,8 +1813,7 @@ fn parse_json_line(
                     state.explicit_error = Some(msg.to_string());
                 }
                 _ => {}
-            }
-        }
+        },
         HarnessKind::Kimi => {
             if event.get("role").and_then(Value::as_str) == Some("assistant") {
                 if let Some(content) = event.get("content").and_then(Value::as_str) {
@@ -1445,7 +1825,7 @@ fn parse_json_line(
                 }
             }
         }
-        HarnessKind::Custom | HarnessKind::Workbuddy => {}
+        HarnessKind::Custom | HarnessKind::Workbuddy | HarnessKind::WorkbuddyCli => {}
     }
     Ok(())
 }
@@ -1572,6 +1952,19 @@ mod tests {
         assert!(built.contains("【助教】\n第一答"));
         assert!(built.contains("=== 当前学生输入 ===\n第二问"));
         assert!(built.contains("只允许输出纯 JSON"));
+    }
+
+    /// Diagnostic for desktop/package-manager discovery without sending a prompt.
+    /// Run with: cargo test ai::harness::tests::detect_installed_cli_runtimes -- --ignored --nocapture
+    #[test]
+    #[ignore = "depends on locally installed harness packages"]
+    fn detect_installed_cli_runtimes() {
+        for kind in [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Opencode] {
+            match discover_cli(kind, None) {
+                Ok(cli) => println!("{} => {}", kind.label(), cli.bin.display()),
+                Err(error) => println!("{} => NOT FOUND: {error}", kind.label()),
+            }
+        }
     }
 
     #[test]

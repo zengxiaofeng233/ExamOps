@@ -161,30 +161,42 @@ fn newest_entries(dir: &Path, mut keep: impl FnMut(&str) -> bool) -> Vec<PathBuf
 }
 
 fn cli_inside_root(root: &Path) -> Option<PathBuf> {
-    let direct = root.join("app.asar.unpacked").join("cli").join("bin").join("codebuddy");
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let in_resources = root
-        .join("resources")
-        .join("app.asar.unpacked")
-        .join("cli")
-        .join("bin")
-        .join("codebuddy");
-    if in_resources.is_file() {
-        return Some(in_resources);
+    let relative = ["app.asar.unpacked", "cli", "bin", "codebuddy"]
+        .into_iter()
+        .collect::<PathBuf>();
+    let mut roots = vec![root.to_path_buf()];
+    // Recent desktop releases install the executable below
+    // <install>/versions/<version>/resources. Prefer the newest version and
+    // never recurse through the whole installation directory.
+    roots.extend(newest_entries(&root.join("versions"), |name| {
+        name.split(['.', '-'])
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    }));
+    for candidate_root in roots {
+        for base in [candidate_root.clone(), candidate_root.join("resources")] {
+            let cli = base.join(&relative);
+            if cli.is_file() {
+                return Some(cli);
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let mac = root
-            .join("Contents")
-            .join("Resources")
-            .join("app.asar.unpacked")
-            .join("cli")
-            .join("bin")
-            .join("codebuddy");
-        if mac.is_file() {
-            return Some(mac);
+        let mut roots = vec![root.to_path_buf()];
+        roots.extend(newest_entries(&root.join("versions"), |name| {
+            name.split(['.', '-'])
+                .next()
+                .is_some_and(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        }));
+        for candidate_root in roots {
+            let mac = candidate_root
+                .join("Contents")
+                .join("Resources")
+                .join(&relative);
+            if mac.is_file() {
+                return Some(mac);
+            }
         }
     }
     None
@@ -223,7 +235,8 @@ fn registry_workbuddy_roots() -> Vec<(String, PathBuf)> {
     ];
     for hive in hives {
         let mut cmd = std::process::Command::new("reg");
-        cmd.args(["query", hive, "/s"]).creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["query", hive, "/s"])
+            .creation_flags(CREATE_NO_WINDOW);
         let Ok(out) = cmd.output() else { continue };
         if !out.status.success() {
             continue;
@@ -240,7 +253,12 @@ fn registry_workbuddy_roots() -> Vec<(String, PathBuf)> {
                 out_roots.push((name.to_string(), PathBuf::from(loc)));
             }
             if !icon.is_empty() {
-                let cleaned = icon.split(',').next().unwrap_or(icon).trim().trim_matches('"');
+                let cleaned = icon
+                    .split(',')
+                    .next()
+                    .unwrap_or(icon)
+                    .trim()
+                    .trim_matches('"');
                 let icon_path = PathBuf::from(cleaned);
                 if let Some(parent) = icon_path.parent() {
                     out_roots.push((name.to_string(), parent.to_path_buf()));
@@ -257,7 +275,9 @@ fn registry_workbuddy_roots() -> Vec<(String, PathBuf)> {
             }
             let trimmed = line.trim();
             let mut parts = trimmed.splitn(3, "    ").filter(|s| !s.trim().is_empty());
-            let (Some(key), Some(_reg_type), Some(val)) = (parts.next(), parts.next(), parts.next()) else {
+            let (Some(key), Some(_reg_type), Some(val)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
                 continue;
             };
             match key.trim() {
@@ -297,7 +317,10 @@ fn discover_places(custom_path: Option<&str>) -> Vec<WorkBuddyPlace> {
             let pid_file = temp.join("wb").join(scope).join("sidecar.pid");
             if let Ok(raw) = std::fs::read_to_string(&pid_file) {
                 if let Some(caps) = uuid_re.captures(&raw) {
-                    control = Some(format!(r"\\.\pipe\workbuddy-{scope}-sidecar-control-{}", &caps[1]));
+                    control = Some(format!(
+                        r"\\.\pipe\workbuddy-{scope}-sidecar-control-{}",
+                        &caps[1]
+                    ));
                 }
             }
         }
@@ -306,11 +329,15 @@ fn discover_places(custom_path: Option<&str>) -> Vec<WorkBuddyPlace> {
             let _ = &uuid_re;
             let uid = current_uid();
             let uid_hash = &sha1_hex(uid.to_string().as_bytes())[..6];
-            let sock_dir = std::env::temp_dir().join(format!("wb-{uid_hash}")).join(scope);
-            control = newest_entries(&sock_dir, |n| n.starts_with("sidecar-") && n.ends_with(".sock"))
-                .into_iter()
-                .next()
-                .map(|p| p.to_string_lossy().to_string());
+            let sock_dir = std::env::temp_dir()
+                .join(format!("wb-{uid_hash}"))
+                .join(scope);
+            control = newest_entries(&sock_dir, |n| {
+                n.starts_with("sidecar-") && n.ends_with(".sock")
+            })
+            .into_iter()
+            .next()
+            .map(|p| p.to_string_lossy().to_string());
         }
 
         let mut candidates: Vec<PathBuf> = Vec::new();
@@ -361,20 +388,30 @@ fn discover_places(custom_path: Option<&str>) -> Vec<WorkBuddyPlace> {
 
         let cli = candidates.into_iter().find(|p| p.is_file());
         let node_versions = config_dir.join("binaries").join("node").join("versions");
-        let node = newest_entries(&node_versions, |n| !n.contains("installing") && !n.contains("extract"))
-            .into_iter()
-            .map(|dir| if cfg!(windows) { dir.join("node.exe") } else { dir.join("bin").join("node") })
-            .find(|p| p.is_file())
-            .or_else(|| super::harness::find_on_path(if cfg!(windows) { "node.exe" } else { "node" }));
+        let node = newest_entries(&node_versions, |n| {
+            !n.contains("installing") && !n.contains("extract")
+        })
+        .into_iter()
+        .map(|dir| {
+            if cfg!(windows) {
+                dir.join("node.exe")
+            } else {
+                dir.join("bin").join("node")
+            }
+        })
+        .find(|p| p.is_file())
+        .or_else(|| super::harness::find_on_path(if cfg!(windows) { "node.exe" } else { "node" }));
 
         let cache = config_dir.join("cache");
         let exact_product = cache.join("acc-product-config-v3.json");
         let product = if exact_product.is_file() {
             Some(exact_product)
         } else {
-            newest_entries(&cache, |n| n.starts_with("acc-product-config-v3-") && n.ends_with(".json"))
-                .into_iter()
-                .next()
+            newest_entries(&cache, |n| {
+                n.starts_with("acc-product-config-v3-") && n.ends_with(".json")
+            })
+            .into_iter()
+            .next()
         };
 
         result.push(WorkBuddyPlace {
@@ -415,7 +452,8 @@ fn app_process_running() -> bool {
     #[cfg(windows)]
     {
         let mut cmd = std::process::Command::new("tasklist");
-        cmd.args(["/FO", "CSV", "/NH"]).creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW);
         if let Ok(out) = cmd.output() {
             let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
             return stdout.contains("\"workbuddy");
@@ -441,8 +479,10 @@ async fn sidecar_call(
 ) -> Result<Value, String> {
     let request_line = format!(
         "{}\n",
-        serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
-            .map_err(|e| e.to_string())?
+        serde_json::to_string(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+        )
+        .map_err(|e| e.to_string())?
     );
     let io_fut = async {
         #[cfg(windows)]
@@ -461,10 +501,15 @@ async fn sidecar_call(
             }
         };
         #[cfg(unix)]
-        let stream = tokio::net::UnixStream::connect(control_path).await.map_err(|e| e.to_string())?;
+        let stream = tokio::net::UnixStream::connect(control_path)
+            .await
+            .map_err(|e| e.to_string())?;
 
         let (reader, mut writer) = tokio::io::split(stream);
-        writer.write_all(request_line.as_bytes()).await.map_err(|e| e.to_string())?;
+        writer
+            .write_all(request_line.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
         writer.flush().await.map_err(|e| e.to_string())?;
         let mut lines = BufReader::new(reader).lines();
         while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
@@ -501,14 +546,32 @@ async fn sidecar_call(
     }
 }
 
+fn sidecar_unavailable_detail(label: &str, running: bool) -> String {
+    if running {
+        format!(
+            "已检测到 {label}，但未检测到可用的外置 ACP 控制服务；普通对话不会唤醒该服务。请确认桌面版本支持外置 Agent，或改用 API 模型"
+        )
+    } else {
+        format!("已安装 {label}，请先打开并登录 WorkBuddy 桌面端")
+    }
+}
+
 pub async fn probe(custom_path: Option<&str>) -> WorkBuddyProbe {
     let places = discover_places(custom_path);
     let cancel = CancellationToken::new();
     for place in &places {
-        let Some(control) = &place.control else { continue };
-        if sidecar_call(control, "session.list", json!({}), Duration::from_millis(2000), &cancel)
-            .await
-            .is_ok()
+        let Some(control) = &place.control else {
+            continue;
+        };
+        if sidecar_call(
+            control,
+            "session.list",
+            json!({}),
+            Duration::from_millis(2000),
+            &cancel,
+        )
+        .await
+        .is_ok()
         {
             if let Some(cli) = &place.cli {
                 return WorkBuddyProbe {
@@ -522,11 +585,7 @@ pub async fn probe(custom_path: Option<&str>) -> WorkBuddyProbe {
     }
     if let Some(found) = places.iter().find(|p| p.installed || p.cli.is_some()) {
         let path = found.cli.as_ref().map(|p| p.to_string_lossy().to_string());
-        let detail = if app_process_running() {
-            format!("已检测到 {}，但后台会话服务尚未唤醒（在 WorkBuddy 中发起一次对话即可唤醒）", found.label)
-        } else {
-            format!("已安装 {}，请先打开 WorkBuddy 桌面端并保持后台运行", found.label)
-        };
+        let detail = sidecar_unavailable_detail(found.label, app_process_running());
         return WorkBuddyProbe {
             installed: true,
             ready: false,
@@ -542,14 +601,25 @@ pub async fn probe(custom_path: Option<&str>) -> WorkBuddyProbe {
     }
 }
 
-async fn find_live_workbuddy(custom_path: Option<&str>, cancel: &CancellationToken) -> Result<WorkBuddyPlace, GatewayError> {
+async fn find_live_workbuddy(
+    custom_path: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<WorkBuddyPlace, GatewayError> {
     let places = discover_places(custom_path);
     let mut live = Vec::new();
     for place in &places {
-        let Some(control) = &place.control else { continue };
-        if sidecar_call(control, "session.list", json!({}), Duration::from_secs(3), cancel)
-            .await
-            .is_ok()
+        let Some(control) = &place.control else {
+            continue;
+        };
+        if sidecar_call(
+            control,
+            "session.list",
+            json!({}),
+            Duration::from_secs(3),
+            cancel,
+        )
+        .await
+        .is_ok()
         {
             live.push(place.clone());
         }
@@ -565,12 +635,12 @@ async fn find_live_workbuddy(custom_path: Option<&str>, cancel: &CancellationTok
                 "未在本机找到 WorkBuddy，请先安装并登录 WorkBuddy 桌面端".into(),
             ));
         }
-        let msg = if app_process_running() {
-            "WorkBuddy 已打开，但后台会话服务尚未就绪。请先在 WorkBuddy 桌面端发起一次对话以唤醒服务后再试"
-        } else {
-            "WorkBuddy 桌面端未打开，请先打开 WorkBuddy 并保持后台（托盘）运行"
-        };
-        return Err(GatewayError::Harness(msg.into()));
+        let found = places.iter().find(|p| p.installed || p.cli.is_some());
+        let label = found.map(|p| p.label).unwrap_or("WorkBuddy");
+        return Err(GatewayError::Harness(sidecar_unavailable_detail(
+            label,
+            app_process_running(),
+        )));
     };
     if place.cli.is_none() {
         return Err(GatewayError::Harness(format!(
@@ -640,12 +710,21 @@ pub async fn stream_workbuddy(
     let session_id = new_session_id();
 
     let mut env_map: HashMap<String, String> = HashMap::new();
-    let node_dir = node.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    let sys_path = std::env::var("PATH").or_else(|_| std::env::var("Path")).unwrap_or_default();
+    let node_dir = node
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let sys_path = std::env::var("PATH")
+        .or_else(|_| std::env::var("Path"))
+        .unwrap_or_default();
     let sep = if cfg!(windows) { ";" } else { ":" };
     env_map.insert(
         "PATH".into(),
-        if node_dir.is_empty() { sys_path } else { format!("{node_dir}{sep}{sys_path}") },
+        if node_dir.is_empty() {
+            sys_path
+        } else {
+            format!("{node_dir}{sep}{sys_path}")
+        },
     );
     if let Some(home) = home_dir() {
         env_map.insert("HOME".into(), home.to_string_lossy().to_string());
@@ -653,9 +732,20 @@ pub async fn stream_workbuddy(
     #[cfg(windows)]
     {
         for key in [
-            "SystemRoot", "SystemDrive", "WINDIR", "USERPROFILE", "USERNAME",
-            "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "COMSPEC", "PATHEXT",
-            "ProgramFiles", "ProgramFiles(x86)", "ProgramData",
+            "SystemRoot",
+            "SystemDrive",
+            "WINDIR",
+            "USERPROFILE",
+            "USERNAME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "COMSPEC",
+            "PATHEXT",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
         ] {
             if let Ok(val) = std::env::var(key) {
                 env_map.insert(key.into(), val);
@@ -669,7 +759,10 @@ pub async fn stream_workbuddy(
     env_map.insert("WORKBUDDY_DATA_FOLDER_NAME".into(), place.folder.into());
     env_map.insert("CODEBUDDY_HOST".into(), "workbuddy-desktop".into());
     if let Some(product) = &place.product {
-        env_map.insert("ACC_PRODUCT_CONFIG_PATH".into(), product.to_string_lossy().to_string());
+        env_map.insert(
+            "ACC_PRODUCT_CONFIG_PATH".into(),
+            product.to_string_lossy().to_string(),
+        );
     }
     if place.internal_env {
         env_map.insert("CODEBUDDY_INTERNET_ENVIRONMENT".into(), "internal".into());
@@ -702,19 +795,39 @@ pub async fn stream_workbuddy(
         "port": 0,
     });
 
-    let created = match sidecar_call(&control, "session.create", create_params, Duration::from_secs(45), cancel).await {
+    let created = match sidecar_call(
+        &control,
+        "session.create",
+        create_params,
+        Duration::from_secs(45),
+        cancel,
+    )
+    .await
+    {
         Ok(v) => v,
-        Err(msg) if msg == "cancelled" => return finish(Completion::default(), Some(GatewayError::Cancelled)),
+        Err(msg) if msg == "cancelled" => {
+            return finish(Completion::default(), Some(GatewayError::Cancelled))
+        }
         Err(msg) => {
             return finish(
                 Completion::default(),
-                Some(GatewayError::Harness(format!("WorkBuddy 无法创建会话：{msg}"))),
+                Some(GatewayError::Harness(format!(
+                    "WorkBuddy 无法创建会话：{msg}"
+                ))),
             )
         }
     };
 
-    let runtime_id = created.get("runtimeId").and_then(Value::as_str).unwrap_or("").to_string();
-    let endpoint = created.get("acpEndpoint").and_then(Value::as_str).unwrap_or("").to_string();
+    let runtime_id = created
+        .get("runtimeId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let endpoint = created
+        .get("acpEndpoint")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let endpoint_re = Regex::new(r"^http://127\.0\.0\.1:\d{1,5}/api/v1/acp$").expect("endpoint re");
 
     let mut completion = Completion::default();
@@ -839,7 +952,14 @@ pub async fn stream_workbuddy(
     if !runtime_id.is_empty() {
         kill_params["expectedRuntimeId"] = json!(runtime_id);
     }
-    let _ = sidecar_call(&control, "session.kill", kill_params, Duration::from_millis(2500), &cleanup_cancel).await;
+    let _ = sidecar_call(
+        &control,
+        "session.kill",
+        kill_params,
+        Duration::from_millis(2500),
+        &cleanup_cancel,
+    )
+    .await;
 
     match run_result {
         Ok(()) => finish(completion, None),
@@ -868,7 +988,10 @@ async fn acp_call(
         .header("x-codebuddy-request", "1")
         .header("acp-connection-id", connection_id)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
         .json(&json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params }));
     if !session_token.is_empty() {
         req = req.header("acp-session-token", session_token);
@@ -936,13 +1059,22 @@ async fn acp_call(
         while let Some(at) = buffer.find('\n') {
             let line = buffer[..at].trim().to_string();
             buffer.drain(..=at);
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let Ok(frame) = serde_json::from_str::<Value>(data.trim()) else { continue };
-            if frame.get("id").and_then(Value::as_str) == Some(req_id) && frame.get("method").is_none() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(data.trim()) else {
+                continue;
+            };
+            if frame.get("id").and_then(Value::as_str) == Some(req_id)
+                && frame.get("method").is_none()
+            {
                 return finish_frame(frame);
             }
             if let Some(update) = frame.pointer("/params/update") {
-                let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                let kind = update
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if kind == "agent_message_chunk" {
                     if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
                         if !text.is_empty() {
@@ -1003,6 +1135,66 @@ async fn acp_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_install_root(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "examops-workbuddy-discovery-{}-{}-{label}",
+            std::process::id(),
+            nonce
+        ));
+        std::fs::create_dir_all(&root).expect("create test install root");
+        root
+    }
+
+    fn write_versioned_cli(root: &Path, version: &str) -> PathBuf {
+        let cli = root
+            .join("versions")
+            .join(version)
+            .join("resources")
+            .join("app.asar.unpacked")
+            .join("cli")
+            .join("bin")
+            .join("codebuddy");
+        std::fs::create_dir_all(cli.parent().expect("cli parent")).expect("create cli directory");
+        std::fs::write(&cli, b"test").expect("write test cli");
+        cli
+    }
+
+    #[test]
+    fn discovers_versioned_desktop_install() {
+        let root = test_install_root("versioned");
+        let expected = write_versioned_cli(&root, "5.12.3");
+        assert_eq!(cli_inside_root(&root), Some(expected));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn custom_launcher_path_finds_versioned_cli() {
+        let root = test_install_root("custom-launcher");
+        let expected = write_versioned_cli(&root, "5.12.3");
+        let launcher = root.join(if cfg!(windows) {
+            "WorkBuddy.exe"
+        } else {
+            "WorkBuddy"
+        });
+        std::fs::write(&launcher, b"test").expect("write test launcher");
+        assert_eq!(
+            resolve_custom_cli(&launcher.to_string_lossy()),
+            Some(expected)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unavailable_message_does_not_suggest_obsolete_wakeup() {
+        let detail = sidecar_unavailable_detail("WorkBuddy（国内版）", true);
+        assert!(detail.contains("外置 ACP 控制服务"));
+        assert!(!detail.contains("发起一次对话"));
+    }
 
     #[test]
     fn sha1_matches_rfc3174_and_workbuddy_scopes() {

@@ -113,4 +113,54 @@ describe('ProfileDialog local Harness flow', () => {
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await vi.waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
   })
+
+  it('connects the standalone WorkBuddy CLI without a desktop sidecar', async () => {
+    vi.mocked(ModelService.detectHarnesses).mockResolvedValue([
+      {
+        id: 'workbuddy_cli',
+        label: 'WorkBuddy CLI (ACP)',
+        description: '官方 ACP 独立模式',
+        available: true,
+        ready: true,
+        binary_path: 'C:\\nodejs\\node.exe',
+        detail: '已检测到独立 CLI；如未登录，请运行 `codebuddy`'
+      }
+    ])
+    vi.mocked(ModelService.test).mockRejectedValue(
+      new Error('WorkBuddy Code CLI 尚未登录。请在终端运行 `codebuddy` 完成登录')
+    )
+
+    const host = document.createElement('div')
+    document.body.append(host)
+    app = createApp({
+      setup: () => () =>
+        h(ProfileDialog, {
+          open: true,
+          profile: null,
+          initialMode: 'harness'
+        })
+    })
+    app.mount(host)
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('官方 ACP 协议启动独立 WorkBuddy Code CLI')
+    })
+    const nameInput = document.body.querySelector<HTMLInputElement>('#p-name')!
+    expect(nameInput.value).toBe('WorkBuddy CLI (ACP)')
+
+    const testBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(b =>
+      b.textContent?.includes('测试连接')
+    )!
+    testBtn.click()
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('请在终端运行 `codebuddy` 完成登录')
+    })
+    expect(ModelService.test).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider_kind: 'harness',
+        harness: 'workbuddy_cli',
+        api_key: ''
+      })
+    )
+  })
 })

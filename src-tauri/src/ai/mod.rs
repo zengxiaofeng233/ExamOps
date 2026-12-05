@@ -10,6 +10,7 @@ pub mod profiles;
 pub mod sse;
 pub mod tokens;
 pub mod workbuddy;
+pub mod workbuddy_cli;
 
 use crate::error::AppResult;
 use crate::security::SecretStore;

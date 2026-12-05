@@ -5,6 +5,7 @@ export type ProviderKind = 'openai_compat' | 'harness'
 export type HarnessId =
   | 'antigravity'
   | 'workbuddy'
+  | 'workbuddy_cli'
   | 'codex'
   | 'claude'
   | 'dsh'

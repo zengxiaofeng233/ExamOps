@@ -125,7 +125,8 @@ import type { ContextSettings } from '@/types/app'
 
 const HARNESS_LABELS: Record<string, string> = {
   antigravity: 'Antigravity',
-  workbuddy: 'WorkBuddy',
+  workbuddy: 'WorkBuddy 桌面端',
+  workbuddy_cli: 'WorkBuddy CLI (ACP)',
   codex: 'Codex',
   claude: 'Claude Code',
   dsh: 'DeepSeek Harness',

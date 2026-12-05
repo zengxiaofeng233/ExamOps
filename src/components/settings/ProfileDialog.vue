@@ -42,9 +42,9 @@
                 <span class="text-sm font-medium text-slate-900">{{ item.label }}</span>
                 <span v-if="item.id === 'custom'" class="badge bg-slate-100 text-slate-600">自定义</span>
                 <span v-else-if="item.available && item.ready" class="badge bg-emerald-50 text-emerald-700">
-                  {{ item.id === 'workbuddy' ? '运行中' : '已检测到' }}
+                  {{ item.id === 'workbuddy' ? '运行中' : item.id === 'workbuddy_cli' ? '已安装' : '已检测到' }}
                 </span>
-                <span v-else-if="item.available" class="badge bg-amber-50 text-amber-700">需唤醒桌面端</span>
+                <span v-else-if="item.available" class="badge bg-amber-50 text-amber-700">{{ item.id === 'workbuddy' ? '控制服务未就绪' : '需检查登录' }}</span>
                 <span v-else class="badge bg-slate-100 text-slate-500">未检测到</span>
               </div>
               <span class="mt-1 line-clamp-2 text-xs text-slate-500">{{ item.description }}</span>
@@ -101,8 +101,11 @@
             <template v-if="form.harness === 'custom'">
               ExamOps 会将完整课程上下文与提问通过标准输入（stdin）传给该命令，并实时读取标准输出（stdout）作为回答。
             </template>
+            <template v-else-if="form.harness === 'workbuddy_cli'">
+              推荐：通过官方 ACP 协议启动独立 WorkBuddy Code CLI，无需打开桌面端。首次使用请在终端运行 <code>codebuddy</code> 完成登录；不要把桌面端内置 CLI 路径填在这里。
+            </template>
             <template v-else-if="form.harness === 'workbuddy'">
-              像 Pachat 一样直接通过本机 WorkBuddy 控制管道创建无打扰会话，请保持 WorkBuddy 在后台运行且已登录账号。
+              旧版兼容：通过 WorkBuddy 桌面端的外置 ACP 控制服务连接，需要桌面端支持并启动该服务。新版桌面端建议使用 WorkBuddy CLI (ACP)。
             </template>
             <template v-else>
               无需填写 API Key；调用时在独立临时目录中以受限只读模式运行，不会改动你的任何代码或文件。
@@ -223,7 +226,8 @@ import { errorMessage } from '@/utils/errors'
 
 const FALLBACK_HARNESSES: HarnessStatus[] = [
   { id: 'antigravity', label: 'Antigravity', description: '使用本机 Antigravity CLI（agy）已登录的 Google 账号免费调用', available: false, ready: false, binary_path: null, detail: '正在检测…' },
-  { id: 'workbuddy', label: 'WorkBuddy', description: '连接正在运行的腾讯 WorkBuddy / WorkBuddy AI 桌面端', available: false, ready: false, binary_path: null, detail: '正在检测…' },
+  { id: 'workbuddy_cli', label: 'WorkBuddy CLI (ACP)', description: '通过官方 ACP 协议调用独立 WorkBuddy Code CLI，无需启动桌面端', available: false, ready: false, binary_path: null, detail: '正在检测…' },
+  { id: 'workbuddy', label: 'WorkBuddy 桌面端', description: '旧版兼容：连接正在运行的 WorkBuddy 桌面端控制服务', available: false, ready: false, binary_path: null, detail: '正在检测…' },
   { id: 'codex', label: 'Codex', description: '使用本机 OpenAI Codex 直接回答问题', available: false, ready: false, binary_path: null, detail: '正在检测…' },
   { id: 'claude', label: 'Claude Code', description: '使用本机 Claude Code CLI 回答问题', available: false, ready: false, binary_path: null, detail: '正在检测…' },
   { id: 'dsh', label: 'DeepSeek Harness', description: '连接本机 DeepSeek Harness 桌面端无头会话', available: false, ready: false, binary_path: null, detail: '正在检测…' },

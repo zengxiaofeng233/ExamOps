@@ -15,6 +15,7 @@ pub const PROVIDER_HARNESS: &str = "harness";
 pub enum HarnessKind {
     Antigravity,
     Workbuddy,
+    WorkbuddyCli,
     Codex,
     Claude,
     Dsh,
@@ -26,6 +27,7 @@ pub enum HarnessKind {
 impl HarnessKind {
     pub const ALL: &'static [HarnessKind] = &[
         HarnessKind::Antigravity,
+        HarnessKind::WorkbuddyCli,
         HarnessKind::Workbuddy,
         HarnessKind::Codex,
         HarnessKind::Claude,
@@ -39,6 +41,7 @@ impl HarnessKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "antigravity" | "agy" => Some(Self::Antigravity),
             "workbuddy" => Some(Self::Workbuddy),
+            "workbuddy_cli" | "workbuddy-cli" => Some(Self::WorkbuddyCli),
             "codex" => Some(Self::Codex),
             "claude" | "claude_code" => Some(Self::Claude),
             "dsh" | "deepseek" => Some(Self::Dsh),
@@ -53,6 +56,7 @@ impl HarnessKind {
         match self {
             Self::Antigravity => "antigravity",
             Self::Workbuddy => "workbuddy",
+            Self::WorkbuddyCli => "workbuddy_cli",
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Dsh => "dsh",
@@ -65,7 +69,8 @@ impl HarnessKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Antigravity => "Antigravity",
-            Self::Workbuddy => "WorkBuddy",
+            Self::Workbuddy => "WorkBuddy 桌面端",
+            Self::WorkbuddyCli => "WorkBuddy CLI (ACP)",
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
             Self::Dsh => "DeepSeek Harness",
